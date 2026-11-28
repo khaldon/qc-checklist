@@ -2,23 +2,27 @@
 """
 QC Toast Checklist for 3D dental-arch reviews
 =============================================
-Semi-transparent, always-on-top "toasts" floating over every other application
-(e.g. your 3D viewer). One toast per QC check, each with a Pass (✓) and Fail (✗) button,
-plus a header toast showing the OPERATOR and the CASE you are checking.
+Compact, semi-transparent, always-on-top "toasts" floating over every other application
+(e.g. your 3D viewer): a header toast (operator + case + progress) and one toast per check, each
+with a Pass (✓) and Fail (✗) button.
 
-The 8 checks: case version number, mismatch, B grade note, attachment processing,
-tooth numbering, axis, arch curve, extra material and undercut.
+Where the data lives
+--------------------
+* GOOGLE SHEET (recommended; menu -> "Connect Google Sheet...", see google_apps_script/Code.gs):
+    tab "Sheet1"    results, one row per case (unchanged layout)
+    tab "Checklist" the checks, typed by you (one per row). Edit / reorder / delete: the app follows.
+    tab "Operators" the operator names, typed by you. Delete a row: the operator disappears from the app.
+  The app re-reads those two tabs at startup, every 5 minutes, and on menu -> "Sync now".
+  Cases are added in the app (per operator; paste a whole list).
+* Without a Google Sheet the app works locally: built-in checks, operators created in the app,
+  results in qc_results.xlsx.
 
 Workflow
 --------
-1. Create an operator (menu -> Operator -> New operator), then paste that operator's case numbers.
-2. Judge the 8 checks with the hotkeys (or click the ✓ / ✗ buttons on the toasts).
-3. When all 8 are judged, the case is saved as one row in your GOOGLE SHEET
-   (date, time, operator, case, each check, passed/failed, PASS/FAIL). Set it up once:
-   menu -> "Connect Google Sheet..." (see google_apps_script/Code.gs). Without it the
-   rows go to a local qc_results.xlsx instead.
-4. Press the Next-case hotkey: the operator's next unfinished case loads.
-Each operator has their own cases and their own Pass/Fail status for the same checklist.
+1. Pick the operator and case (header toast / menu, or Ctrl+Alt+F to search).
+2. Judge the checks with the hotkeys (or click the ✓ / ✗ buttons).
+3. When every check is judged the case is saved as one row (date, 12-hour time, operator, case,
+   result, passed, failed, one column per check). Ctrl+Alt+N loads the operator's next unfinished case.
 
 Mouse
 -----
@@ -31,20 +35,19 @@ Mouse
 Global hotkeys (Windows; work while another app has focus; editable in qc_checklist_state.json)
 * Ctrl+Alt+Space .. PASS the next item   * Ctrl+Alt+X .. FAIL the next item   * Ctrl+Alt+Z .. undo
 * Ctrl+Alt+N ..... next case             * Ctrl+Alt+H .. show/hide toasts     * Ctrl+Alt+R .. reset case
-* Ctrl+Alt+F ..... search operator / case number and jump there
+* Ctrl+Alt+F ..... search / browse operators and case numbers and jump there
 * Ctrl+Alt+V ..... view: all checks  <->  only the next check (smallest possible)
 (The next item to be judged has a yellow outline.)
 
-Files next to the exe: qc_checklist_state.json (operators, cases, statuses, Google connection) and,
-only when no Google Sheet is connected, qc_results.xlsx. If the sheet can't be reached (offline,
-file open in Excel) rows are kept and re-sent automatically, even after a restart.
+Files next to the exe: qc_checklist_state.json (cases, statuses, Google connection, last synced
+checklist/operators) and, only without a Google Sheet, qc_results.xlsx. If the sheet can't be reached
+(offline) results are kept and re-sent automatically, even after a restart.
 
 Auto-update (Windows .exe built by CI, see .github/workflows/build.yml)
 -----------------------------------------------------------------------
 On start (and every 6 h) the app asks GitHub Releases for a newer version, downloads
 QCChecklist.exe in the background, verifies its SHA-256, and applies it the next time
-the app starts. "Check for updates" in the menu installs a newer version immediately
-(download -> restart). Background checks never interrupt you; they apply on next start.
+the app starts. "Check for updates" in the menu installs a newer version immediately.
 Set UPDATE_REPO below to "your-user/your-repo".
 
 Requires: Python 3.10+, PyQt6, openpyxl  ->  pip install -r requirements.txt
@@ -73,6 +76,7 @@ from PyQt6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QGuiApp
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -131,7 +135,9 @@ API_URL = "https://api.github.com/repos/{repo}/releases/latest"
 REQUIRE_HTTPS = True
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000  # re-check every 6 hours
 
-CHECKLIST_REFRESH_MS = 5 * 60 * 1000          # re-read the shared checklist every 5 minutes
+CHECKLIST_REFRESH_MS = 5 * 60 * 1000          # re-read the Checklist / Operators tabs every 5 minutes
+MENU_MAX_OPERATORS = 12                       # menus show the most useful few; the rest via Browse / search
+MENU_MAX_CASES = 15
 
 # --- Google Sheet -----------------------------------------------------------
 GOOGLE_SHEET_URL = "https://docs.google.com/spreadsheets/d/159GgHct3sJ-hU3QAlL2hNHqwoB1Js6H3BoIp41J9c7E/edit"
@@ -1066,49 +1072,64 @@ class GoogleSheet:
     def upsert(self, records: list[dict[str, Any]]) -> None:
         self._post({"action": "upsert", "records": records})
 
-    def get_checklist(self) -> list[dict[str, Any]] | None:
-        return self._post({"action": "get_checklist"}).get("checklist")
+    def get_config(self) -> dict[str, Any]:
+        """{"checklist": [{id, text}], "operators": [names], "gids": {...}} from the Checklist/Operators tabs."""
+        return self._post({"action": "get_config"})
 
-    def set_checklist(self, items: list[dict[str, Any]], admin: str) -> None:
-        self._post({"action": "set_checklist", "checklist": items, "admin": admin})
+    def add_operators(self, names: list[str]) -> int:
+        return int(self._post({"action": "add_operators", "names": names}).get("added", 0))
 
 
 # --------------------------------------------------------------------------- #
 # Small dialogs: search (operators / case numbers) and the checklist editor
 # --------------------------------------------------------------------------- #
 class SearchDialog(QDialog):
-    """Type to filter operators and case numbers; Enter (or double-click) jumps there."""
+    """Scrollable list + type-to-filter. entries: (label, operator, case or None, status)."""
+    FILTERS = (("All", None), ("Not finished", ("new", "partial")), ("Failed", ("fail",)), ("Passed", ("pass",)))
 
-    def __init__(self, entries: list[tuple[str, str, str | None]]) -> None:
+    def __init__(self, entries: list[tuple[str, str, str | None, str]], title: str = "Go to operator / case") -> None:
         super().__init__()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setWindowTitle("Go to operator / case")
-        self.setMinimumSize(380, 340)
+        self.setWindowTitle(title)
+        self.setMinimumSize(420, 440)
         self.entries = entries
         self.chosen: tuple[str, str | None] | None = None
         lay = QVBoxLayout(self)
+        top = QHBoxLayout()
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Type an operator name or a case number…")
         self.edit.setClearButtonEnabled(True)
+        top.addWidget(self.edit, 1)
+        self.combo = QComboBox()
+        for label, _ in self.FILTERS:
+            self.combo.addItem(label)
+        self.combo.setVisible(any(e[2] is not None for e in entries))     # status filter only makes sense for cases
+        top.addWidget(self.combo)
+        lay.addLayout(top)
         self.list = QListWidget()
-        lay.addWidget(self.edit)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         lay.addWidget(self.list, 1)
+        self.count = QLabel("")
+        lay.addWidget(self.count)
         self.edit.textChanged.connect(self._filter)
+        self.combo.currentIndexChanged.connect(self._filter)
         self.edit.returnPressed.connect(self._accept_current)
         self.list.itemDoubleClicked.connect(lambda _item: self._accept_current())
-        self._filter("")
+        self._filter()
 
-    def _filter(self, text: str) -> None:
-        tokens = text.lower().split()
+    def _filter(self, *_: Any) -> None:
+        tokens = self.edit.text().lower().split()
+        allowed = self.FILTERS[self.combo.currentIndex()][1]
         self.list.clear()
-        for label, op, case in self.entries:
+        for label, op, case, status in self.entries:
+            if allowed is not None and (case is None or status not in allowed):
+                continue
             hay = label.lower()
             if all(t in hay for t in tokens):
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, (op, case))
                 self.list.addItem(item)
-                if self.list.count() >= 200:
-                    break
+        self.count.setText(f"{self.list.count()} shown of {len(self.entries)}")
         if self.list.count():
             self.list.setCurrentRow(0)
 
@@ -1127,8 +1148,9 @@ class SearchDialog(QDialog):
             self.accept()
 
     @staticmethod
-    def run(entries: list[tuple[str, str, str | None]]) -> tuple[str, str | None] | None:
-        dlg = SearchDialog(entries)
+    def run(entries: list[tuple[str, str, str | None, str]], title: str = "Go to operator / case"
+            ) -> tuple[str, str | None] | None:
+        dlg = SearchDialog(entries, title)
         QTimer.singleShot(0, lambda: (dlg.raise_(), dlg.activateWindow(), dlg.edit.setFocus()))
         _run_dialog(dlg)
         return dlg.chosen
@@ -1214,7 +1236,7 @@ class ChecklistEditor(QDialog):
 # --------------------------------------------------------------------------- #
 class Manager(QObject):
     sheet_result = pyqtSignal(object, str)      # (rows, error) from the background upload thread
-    checklist_fetched = pyqtSignal(object, str) # (items, error) from the checklist fetch thread
+    config_fetched = pyqtSignal(object, str)    # (config, error) from the sheet-sync thread
 
     def __init__(self) -> None:
         super().__init__()
@@ -1229,6 +1251,7 @@ class Manager(QObject):
         self.history: list[int] = []                 # item ids judged in this case (for undo)
         self._dirty = False                          # current case changed since it was last sent
         self._fetching = False
+        self._fetch_manual = False
         self.pending_rows: dict[tuple[str, str, str], list[Any]] = {}
         self._last_rows: dict[tuple[str, str, str], str] = {}
         self._last_sheet_warn = 0.0
@@ -1250,16 +1273,34 @@ class Manager(QObject):
                 if isinstance(v, str) and parse_hotkey(v):
                     self.hotkeys[k] = v
 
-        self.checklist = self._load_checklist(state)
+        gcfg0 = state.get("google_sheet") if isinstance(state.get("google_sheet"), dict) else {}
+        sheet_mode = bool(str(gcfg0.get("url") or "").strip() and str(gcfg0.get("token") or "").strip())
+        # With a Google Sheet the checklist and operators come from its tabs; the built-in checklist is not used.
+        if sheet_mode:
+            from_sheet = state.get("checklist_source") == "sheet"
+            self.checklist = self._clean_checklist(state.get("checklist")) if from_sheet else []
+            self.checklist_source = "sheet" if from_sheet else "local"
+        else:
+            self.checklist = self._load_checklist(state)
+            self.checklist_source = "local"
         try:
             saved_next = int(state.get("next_item_id") or 0)
         except (TypeError, ValueError):
             saved_next = 0
-        self.next_item_id = max(saved_next, max(c["id"] for c in self.checklist) + 1)
+        self.next_item_id = max(saved_next, max((c["id"] for c in self.checklist), default=0) + 1)
+        names = state.get("operator_names")
+        self.operator_names: list[str] | None = [str(n) for n in names] if (sheet_mode and isinstance(names, list)) else None
+        gids = state.get("sheet_gids")
+        self.sheet_gids: dict[str, int] = {k: v for k, v in gids.items() if isinstance(v, int)} if isinstance(gids, dict) else {}
+        recent = state.get("recent_ops")
+        self.recent_ops: list[str] = [str(n) for n in recent] if isinstance(recent, list) else []
+        self.operators_offer_done = bool(state.get("operators_offer_done", False))
         self.operators = self._load_operators(state)
         cur = state.get("current") if isinstance(state.get("current"), dict) else {}
-        self.cur_op: str | None = cur.get("operator") if cur.get("operator") in self.operators \
-            else next(iter(self.operators), None)
+        vis0 = list(self.operators) if self.operator_names is None \
+            else [n for n in self.operator_names if n in self.operators]
+        self.cur_op: str | None = cur.get("operator") if cur.get("operator") in vis0 \
+            else (vis0[0] if vis0 else None)
         self.cur_case: str | None = None
         if self.cur_op:
             cases = self.operators[self.cur_op]["cases"]
@@ -1271,7 +1312,7 @@ class Manager(QObject):
         self._flushing = False
         self._flush_thread: threading.Thread | None = None
         self.sheet_result.connect(self._on_sheet_result)
-        self.checklist_fetched.connect(self._on_checklist_fetched)
+        self.config_fetched.connect(self._on_config_fetched)
         # records that could not be sent last time (offline / file locked) are retried
         for r in state.get("pending_rows") or []:
             if isinstance(r, dict) and r.get("operator") and r.get("case") and isinstance(r.get("items"), dict):
@@ -1355,10 +1396,10 @@ class Manager(QObject):
         self.refresh_mask()
         QTimer.singleShot(700, self._startup_prompt)
         QTimer.singleShot(3000, self.flush_sheet)
-        QTimer.singleShot(2500, self.fetch_checklist)
+        QTimer.singleShot(2500, self.fetch_config)
         self._checklist_timer = QTimer(self)
         self._checklist_timer.setInterval(CHECKLIST_REFRESH_MS)
-        self._checklist_timer.timeout.connect(self.fetch_checklist)
+        self._checklist_timer.timeout.connect(self.fetch_config)
         self._checklist_timer.start()
 
     # ------------------------------------------------------------ loading #
@@ -1438,14 +1479,19 @@ class Manager(QObject):
         positions = {str(t.key): [t.global_pos().x(), t.global_pos().y()]
                      for t in self._all_toasts() if t.custom_pos}
         data = {
-            "version": 6,
+            "version": 7,
             "opacity": self.opacity,
             "hide_judged": self.hide_judged,
             "view": self.view,
             "origin": [o.x(), o.y()] if o is not None else None,
             "hotkeys": self.hotkeys,
             "checklist": self.checklist,
+            "checklist_source": self.checklist_source,
             "next_item_id": self.next_item_id,
+            "operator_names": self.operator_names,
+            "sheet_gids": self.sheet_gids,
+            "recent_ops": self.recent_ops,
+            "operators_offer_done": self.operators_offer_done,
             "operators": self.operators,
             "current": {"operator": self.cur_op, "case": self.cur_case},
             "positions": positions,
@@ -1476,7 +1522,7 @@ class Manager(QObject):
 
     def _is_complete(self, case: dict[str, Any]) -> bool:
         j, _, _, total = self.case_counts(case)
-        return j == total
+        return total > 0 and j == total
 
     def first_unjudged(self) -> Toast | None:
         case = self.current_case()
@@ -1486,17 +1532,29 @@ class Manager(QObject):
 
     def _case_icon(self, case: dict[str, Any]) -> str:
         j, _, f, total = self.case_counts(case)
-        if j == total:
+        if total and j == total:
             return "✗" if f else "✓"
         return "◐" if j else "○"
+
+    def _case_status(self, case: dict[str, Any]) -> str:
+        j, _, f, total = self.case_counts(case)
+        if total and j == total:
+            return "fail" if f else "pass"
+        return "partial" if j else "new"
 
     # ---------------------------------------------------------- refreshing #
     def _header_info(self) -> tuple[str, str]:
         tag = "<b style='color:#26c6da'>QC</b>"
         dim = "<span style='color:#8fb3ba'>"
+        sheet = self.sheet.is_google
         if self.cur_op is None:
-            return "none", f"{tag}&nbsp; <b>No operator</b><br>{dim}click here to create one</span>"
+            hint = "add operators in the Google Sheet" if sheet else "click here to create one"
+            return "none", f"{tag}&nbsp; <b>No operator</b><br>{dim}{hint}</span>"
         op = html.escape(self.cur_op)
+        if not self.checklist:
+            hint = ("loading checklist from the sheet…" if sheet and self.checklist_source != "sheet"
+                    else "checklist is empty: add checks in the sheet" if sheet else "checklist is empty")
+            return "none", f"{tag}&nbsp; <b>{op}</b><br>{dim}{hint}</span>"
         case = self.current_case()
         if case is None:
             return "none", f"{tag}&nbsp; <b>{op}</b><br>{dim}no case: click here to add</span>"
@@ -1505,7 +1563,7 @@ class Manager(QObject):
         if f:
             line += f"&nbsp; <span style='color:#f28b82'>{f}✗</span>"
         state = "progress"
-        if j == total:
+        if total and j == total:
             state = "fail" if f else "pass"
             line += ("&nbsp;&nbsp;<b style='color:#f28b82'>FAIL</b>" if f
                      else "&nbsp;&nbsp;<b style='color:#81c995'>PASS</b>")
@@ -1551,23 +1609,24 @@ class Manager(QObject):
         if case is None:
             return
         was_complete = self._is_complete(case)
+        j0 = self.case_counts(case)[0]
         key = str(item_id)
         if value is None:
             case["status"].pop(key, None)
         else:
             case["status"][key] = value
-            if not case.get("date"):
+            if not case.get("date") or j0 == 0:      # first mark under the current checklist -> today
                 case["date"] = today_str()
             if record:
                 self.history.append(int(item_id))
         case["updated"] = now_iso()
         self._dirty = True
         j, _, f, total = self.case_counts(case)
-        if j == total or case.get("in_sheet"):
+        if (total and j == total) or case.get("in_sheet"):
             self._queue_row(self.cur_op, self.cur_case, case)
         self.refresh_all()
         self.schedule_save()
-        if j == total and not was_complete:
+        if total and j == total and not was_complete:
             self._notify(f"Case {self.cur_case}: " + (f"FAIL ✗ ({f} failed)" if f else "PASS ✓")
                          + f" · saving to {self.sheet.label}…")
 
@@ -1581,6 +1640,9 @@ class Manager(QObject):
 
     def hotkey_judge(self, value: str) -> None:
         """Hotkey: Pass/Fail the next unjudged item."""
+        if not self.checklist:
+            self._notify("The checklist is empty. Add checks in the Checklist tab of the Google Sheet.")
+            return
         if (self.current_case() or self._ensure_case()) is None:
             return
         nxt = self.first_unjudged()
@@ -1631,10 +1693,14 @@ class Manager(QObject):
         self._dirty = False
 
     def _startup_prompt(self) -> None:
-        if not self.operators:
+        if not self.operators and not self.sheet.is_google:
             self.new_operator()
 
     def new_operator(self) -> None:
+        if self.sheet.is_google:                      # operators are typed in the sheet's Operators tab
+            self._notify("Operators come from the Google Sheet (Operators tab). Opening it…")
+            self.open_tab("operators")
+            return
         name = ask_text("New operator", "Operator name:")
         if not name:
             return
@@ -1651,12 +1717,8 @@ class Manager(QObject):
             return
         self._leave_case()
         self.cur_op = name
-        od = self.operators[name]
-        pick = od.get("last_case")
-        if pick not in od["cases"]:
-            pick = next((n for n, c in od["cases"].items() if not self._is_complete(c)),
-                        next(iter(od["cases"]), None))
-        self.cur_case = pick
+        self._touch_recent(name)
+        self.cur_case = self._pick_case(name)
         self.history.clear()
         self.refresh_all()
         self.schedule_save()
@@ -1726,6 +1788,9 @@ class Manager(QObject):
         self.schedule_save()
 
     def delete_operator(self) -> None:
+        if self.sheet.is_google:                      # remove the row in the sheet's Operators tab instead
+            self.open_tab("operators")
+            return
         if self.cur_op is None:
             return
         if not confirm("Delete operator", f"Delete operator {self.cur_op} and all their cases?\n"
@@ -1827,7 +1892,7 @@ class Manager(QObject):
 
     def open_sheet(self) -> None:
         if self.sheet.is_google:
-            QDesktopServices.openUrl(QUrl(GOOGLE_SHEET_URL))
+            self.open_tab("results")
         elif self.sheet.path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.sheet.path)))
         else:
@@ -1861,7 +1926,11 @@ class Manager(QObject):
         self._last_rows.clear()
         self.schedule_save()
         self._notify("Google Sheet connected ✓")
-        QTimer.singleShot(500, self.fetch_checklist)       # pick up the shared checklist
+        QTimer.singleShot(500, self.fetch_config)           # read the Checklist / Operators tabs
+        info("Google Sheet connected", "From now on the checklist and the operator list come from the "
+             "'Checklist' and 'Operators' tabs of your Google Sheet (they are created automatically).\n\n"
+             "Type your checks and operator names there; the app follows any change. "
+             "The app's old built-in checklist is no longer used.")
         n = sum(1 for od in self.operators.values() for cd in od["cases"].values() if self.case_counts(cd)[0])
         if n and confirm("Upload existing results", f"Upload {n} existing case(s) to the Google Sheet now?"):
             self.upload_all()
@@ -1870,7 +1939,10 @@ class Manager(QObject):
         if confirm("Google Sheet", "Stop using the Google Sheet and save to a local Excel file instead?"):
             self.sheet_cfg = {"url": "", "token": ""}
             self.sheet = self._make_sheet()
+            self.checklist_source = "local"
+            self.operator_names = None                # all operators known to this PC are shown again
             self._last_rows.clear()
+            self.refresh_all()
             self.schedule_save()
 
     def upload_all(self) -> None:
@@ -1882,25 +1954,37 @@ class Manager(QObject):
         self.flush_sheet()
 
     # ------------------------------------------------- search / go to #
-    def _search_entries(self) -> list[tuple[str, str, str | None]]:
-        entries: list[tuple[str, str, str | None]] = []
-        for op, od in self.operators.items():
-            entries.append((f"👤  {op}    ({len(od['cases'])} cases)", op, None))
-        order = list(self.operators)
-        if self.cur_op in self.operators:                     # current operator's cases first
-            order.remove(self.cur_op)
-            order.insert(0, self.cur_op)
-        for op in order:
-            for cn, cd in self.operators[op]["cases"].items():
-                entries.append((f"{self._case_icon(cd)}  {cn}    ·    {op}", op, cn))
+    def _search_entries(self, scope: str | None = None) -> list[tuple[str, str, str | None, str]]:
+        """scope: None = operators + all cases, "operators", or "cases" (of the current operator)."""
+        entries: list[tuple[str, str, str | None, str]] = []
+        vis = self.visible_operators()
+        if scope != "cases":
+            for op in vis:
+                entries.append((f"👤  {op}    ({len(self.operators[op]['cases'])} cases)", op, None, "op"))
+        if scope != "operators":
+            order = list(vis)
+            if self.cur_op in order:                              # current operator's cases first
+                order.remove(self.cur_op)
+                order.insert(0, self.cur_op)
+            if scope == "cases":
+                order = [self.cur_op] if self.cur_op in self.operators else []
+            for op in order:
+                for cn, cd in self.operators[op]["cases"].items():
+                    entries.append((f"{self._case_icon(cd)}  {cn}    ·    {op}", op, cn, self._case_status(cd)))
         return entries
 
-    def open_search(self) -> None:
-        """Hotkey / menu: search operators and case numbers and jump straight there."""
-        if not self.operators:
-            self.new_operator()
+    def open_search(self, scope: str | None = None) -> None:
+        """Hotkey / menu: browse + search operators and case numbers and jump straight there."""
+        entries = self._search_entries(scope)
+        if not entries:
+            if not self.visible_operators():
+                self._notify("No operators yet.")
+                self.new_operator()
+            else:
+                self._notify("No cases yet. Use Case -> Add case(s).")
             return
-        pick = SearchDialog.run(self._search_entries())
+        title = {"operators": "Operators", "cases": f"Cases of {self.cur_op}"}.get(scope or "", "Go to operator / case")
+        pick = SearchDialog.run(entries, title)
         if pick:
             self.go_to(pick[0], pick[1])
 
@@ -1946,8 +2030,11 @@ class Manager(QObject):
         self.refresh_all()
 
     def edit_checklist(self) -> None:
-        """Add / rename / delete / reorder checks. With a Google Sheet it is shared with ALL users."""
-        items = ChecklistEditor.run(self.checklist, shared=self.sheet.is_google)
+        """With a Google Sheet the checklist lives in its Checklist tab. Locally: edit it here."""
+        if self.sheet.is_google:
+            self.open_tab("checklist")
+            return
+        items = ChecklistEditor.run(self.checklist, shared=False)
         if items is None:
             return
         if not items:
@@ -1959,58 +2046,179 @@ class Manager(QObject):
                 cid = self.next_item_id
                 self.next_item_id += 1
             new_list.append({"id": int(cid), "text": text})
-        if new_list == self.checklist:
-            return
-        if self.sheet.is_google:
-            pw = ask_text("Admin password", "Admin password (ADMIN_SECRET in the script).\n"
-                          "This change will apply to ALL users:", password=True)
-            if not pw:
-                return
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                self.sheet.set_checklist(new_list, pw)
-                err = ""
-            except Exception as exc:
-                err = str(exc) or exc.__class__.__name__
-            finally:
-                QApplication.restoreOverrideCursor()
-            if err:
-                info("Edit checklist", f"Could not save the shared checklist:\n{err}\n\nNothing was changed.")
-                return
-        self.checklist = new_list
-        self.rebuild_toasts()
-        self.schedule_save()
-        self._notify(f"Checklist saved ({len(new_list)} checks)" + (" for all users ✓" if self.sheet.is_google else ""))
+        if new_list != self.checklist:
+            self.checklist = new_list
+            self.rebuild_toasts()
+            self.schedule_save()
+            self._notify(f"Checklist saved ({len(new_list)} checks)")
 
-    def fetch_checklist(self) -> None:
-        """Ask the Google Sheet for the shared checklist (background thread)."""
+    # --------------------------------------- operators / checklist from the sheet #
+    def visible_operators(self) -> list[str]:
+        """Operators shown in menus. With a Google Sheet: exactly the names in its Operators tab."""
+        if self.operator_names is None:
+            return list(self.operators)
+        return [n for n in self.operator_names if n in self.operators]
+
+    def _touch_recent(self, name: str) -> None:
+        self.recent_ops = [name] + [n for n in self.recent_ops if n != name][:29]
+
+    def _pick_case(self, op: str) -> str | None:
+        od = self.operators[op]
+        pick = od.get("last_case")
+        if pick not in od["cases"]:
+            pick = next((n for n, c in od["cases"].items() if not self._is_complete(c)),
+                        next(iter(od["cases"]), None))
+        return pick
+
+    def _fix_current(self) -> bool:
+        """The current operator may have been removed in the sheet: move to another one."""
+        vis = self.visible_operators()
+        if self.cur_op in vis:
+            return False
+        self._leave_case()
+        pick = next((n for n in self.recent_ops if n in vis), vis[0] if vis else None)
+        self.cur_op = pick
+        self.cur_case = self._pick_case(pick) if pick else None
+        self.history.clear()
+        return True
+
+    def _menu_operators(self, vis: list[str]) -> list[str]:
+        shown: list[str] = [self.cur_op] if self.cur_op in vis else []
+        for n in self.recent_ops + vis:                      # recently used first, then the rest
+            if n in vis and n not in shown and len(shown) < MENU_MAX_OPERATORS:
+                shown.append(n)
+        return shown
+
+    def _menu_cases(self, cases: dict[str, dict[str, Any]]) -> list[str]:
+        shown: list[str] = [self.cur_case] if self.cur_case in cases else []
+        for n, cd in cases.items():                          # unfinished cases first
+            if n not in shown and not self._is_complete(cd) and len(shown) < MENU_MAX_CASES:
+                shown.append(n)
+        for n in cases:
+            if n not in shown and len(shown) < MENU_MAX_CASES:
+                shown.append(n)
+        return shown
+
+    def _apply_operators(self, names: list[str]) -> None:
+        """Make the operator list equal to the sheet's Operators tab (rename/delete follow the sheet)."""
+        clean, seen = [], set()
+        for n in names:
+            if n and n.lower() not in seen:
+                seen.add(n.lower())
+                clean.append(n)
+        before = set(self.visible_operators())
+        first = self.operator_names is None
+        for n in clean:
+            ex = next((k for k in self.operators if k.lower() == n.lower()), None)
+            if ex is None:
+                self.operators[n] = {"cases": {}, "last_case": None}
+            elif ex != n:                                    # only the letter case differs: adopt the sheet's spelling
+                self.operators[n] = self.operators.pop(ex)
+                if self.cur_op == ex:
+                    self.cur_op = n
+                self.recent_ops = [n if r == ex else r for r in self.recent_ops]
+        self.operator_names = clean
+        moved = self._fix_current()
+        if first or moved or set(self.visible_operators()) != before:
+            self.refresh_all()
+            if not first:
+                self._notify(f"Operators updated from the sheet ({len(clean)})")
+        self.schedule_save()
+        if first:
+            QTimer.singleShot(400, self._offer_operator_upload)
+
+    def _offer_operator_upload(self) -> None:
+        """Once: offer to copy operators created in the app into the sheet's Operators tab."""
+        if self.operators_offer_done or not self.sheet.is_google:
+            return
+        self.operators_offer_done = True
+        self.schedule_save()
+        have = {n.lower() for n in (self.operator_names or [])}
+        missing = [n for n in self.operators if n.lower() not in have]
+        if missing and confirm("Operators", f"{len(missing)} operator(s) exist in this app but not in the sheet's "
+                               f"Operators tab:\n{', '.join(missing[:8])}{'…' if len(missing) > 8 else ''}\n\n"
+                               "Add them to the sheet now?"):
+            self.upload_operators()
+
+    def upload_operators(self) -> None:
+        """Copy every operator that exists in this app into the sheet's Operators tab (skips duplicates)."""
+        names = list(self.operators)
+        if not names or not self.sheet.is_google:
+            self._notify("No operators to send.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            added = self.sheet.add_operators(names)
+            err = ""
+        except Exception as exc:
+            added, err = 0, str(exc) or exc.__class__.__name__
+        finally:
+            QApplication.restoreOverrideCursor()
+        if err:
+            info("Operators", f"Could not send the operators:\n{err}")
+            return
+        self._notify(f"{added} operator(s) added to the sheet")
+        self.fetch_config()
+
+    def open_tab(self, which: str) -> None:
+        """Open the Google Sheet on its 'checklist', 'operators' or 'results' tab."""
+        gid = self.sheet_gids.get(which)
+        QDesktopServices.openUrl(QUrl(GOOGLE_SHEET_URL + (f"#gid={gid}" if gid is not None else "")))
+
+    def fetch_config(self, manual: bool = False) -> None:
+        """Read the Checklist + Operators tabs (background thread)."""
         if not self.sheet.is_google or self._fetching:
             return
         self._fetching = True
+        self._fetch_manual = manual
         threading.Thread(target=self._fetch_worker, args=(self.sheet,), daemon=True).start()
 
+    def sync_now(self) -> None:
+        self.fetch_config(manual=True)
+
     def _fetch_worker(self, sheet) -> None:
-        items, err = None, ""
+        cfg, err = None, ""
         try:
-            items = sheet.get_checklist()
+            cfg = sheet.get_config()
         except Exception as exc:
             err = str(exc) or exc.__class__.__name__
-        self.checklist_fetched.emit(items, err)
+        self.config_fetched.emit(cfg, err)
 
     @pyqtSlot(object, str)
-    def _on_checklist_fetched(self, items: Any, err: str) -> None:
+    def _on_config_fetched(self, cfg: Any, err: str) -> None:
+        manual = self._fetch_manual
         self._fetching = False
-        if err:
-            print(f"[warn] checklist fetch failed: {err}", file=sys.stderr)
+        self._fetch_manual = False
+        if err or not isinstance(cfg, dict):
+            print(f"[warn] sheet sync failed: {err}", file=sys.stderr)
+            if manual:
+                self._notify(f"Could not sync with the sheet: {err or 'no reply'}")
             return
-        clean = self._clean_checklist(items)
-        if not clean or clean == self.checklist:
-            return
-        self.checklist = clean
-        self.next_item_id = max(self.next_item_id, max(c["id"] for c in clean) + 1)
-        self.rebuild_toasts()
+        changed = False
+        gids = cfg.get("gids")
+        if isinstance(gids, dict):
+            self.sheet_gids = {k: v for k, v in gids.items() if isinstance(v, int)}
+        items = cfg.get("checklist")
+        if isinstance(items, list):
+            clean = self._clean_checklist(items)
+            first = self.checklist_source != "sheet"
+            if first or clean != self.checklist:
+                self.checklist = clean
+                self.checklist_source = "sheet"
+                self.next_item_id = max(self.next_item_id, max((c["id"] for c in clean), default=0) + 1)
+                self.rebuild_toasts()
+                changed = True
+                self._notify((f"Checklist loaded from the Google Sheet ({len(clean)} checks)" if first
+                              else f"Checklist updated from the sheet ({len(clean)} checks)"))
+        ops = cfg.get("operators")
+        if isinstance(ops, list):
+            names = [str(x).strip() for x in ops if str(x).strip()]
+            if self.operator_names is None or names != self.operator_names:
+                self._apply_operators(names)
+                changed = True
         self.schedule_save()
-        self._notify(f"Checklist updated by admin ({len(clean)} checks)")
+        if manual and not changed:
+            self._notify("Checklist and operators are up to date ✓")
 
     # ------------------------------------------------------- display #
     def set_view(self, view: str) -> None:
@@ -2190,30 +2398,44 @@ class Manager(QObject):
 
         m.addAction(f"🔍 Go to operator / case…    ({hk['search']})", lambda: self.open_search())
 
-        opm = m.addMenu(f"Operator: {self.cur_op or '(none)'}")
-        opm.addAction("🔍 Search…", lambda: self.open_search())
+        vis = self.visible_operators()
+        opm = m.addMenu(f"Operator: {self.cur_op or '(none)'}   ({len(vis)})")
+        opm.addAction("🔍 Browse / search all operators…", lambda: self.open_search("operators"))
         opm.addSeparator()
-        for name in self.operators:
+        shown_ops = self._menu_operators(vis)
+        for name in shown_ops:
             a = opm.addAction(name)
             a.setCheckable(True)
             a.setChecked(name == self.cur_op)
             a.triggered.connect(lambda _=False, n=name: self.switch_operator(n))
-        if self.operators:
-            opm.addSeparator()
-        opm.addAction("➕ New operator…", lambda: self.new_operator())
-        if self.cur_op:
-            opm.addAction(f"🗑 Delete operator “{self.cur_op}”…", lambda: self.delete_operator())
+        if len(vis) > len(shown_ops):
+            opm.addAction(f"… {len(vis) - len(shown_ops)} more: use Browse / search",
+                          lambda: self.open_search("operators"))
+        opm.addSeparator()
+        if self.sheet.is_google:
+            opm.addAction("👥 Edit operators in the Google Sheet…", lambda: self.open_tab("operators"))
+            opm.addAction("⬆ Send my existing operators to the sheet…", lambda: self.upload_operators())
+        else:
+            opm.addAction("➕ New operator…", lambda: self.new_operator())
+            if self.cur_op:
+                opm.addAction(f"🗑 Delete operator “{self.cur_op}”…", lambda: self.delete_operator())
 
-        cm = m.addMenu(f"Case: {self.cur_case or '(none)'}")
-        if self.cur_op:
-            cm.addAction("🔍 Search…", lambda: self.open_search())
+        ncases = len(self.operators[self.cur_op]["cases"]) if self.cur_op in self.operators else 0
+        cm = m.addMenu(f"Case: {self.cur_case or '(none)'}   ({ncases})")
+        if self.cur_op in self.operators:
+            cases = self.operators[self.cur_op]["cases"]
+            cm.addAction("🔍 Browse / search all cases…", lambda: self.open_search("cases"))
             cm.addSeparator()
-            for cn, cd in self.operators[self.cur_op]["cases"].items():
-                a = cm.addAction(f"{self._case_icon(cd)}  {cn}")
+            shown_cases = self._menu_cases(cases)
+            for cn in shown_cases:
+                a = cm.addAction(f"{self._case_icon(cases[cn])}  {cn}")
                 a.setCheckable(True)
                 a.setChecked(cn == self.cur_case)
                 a.triggered.connect(lambda _=False, n=cn: self.set_case(n))
-            if self.operators[self.cur_op]["cases"]:
+            if len(cases) > len(shown_cases):
+                cm.addAction(f"… {len(cases) - len(shown_cases)} more: use Browse / search",
+                             lambda: self.open_search("cases"))
+            if cases:
                 cm.addSeparator()
             cm.addAction("➕ Add case(s)…", lambda: self.add_cases())
             if self.cur_case:
@@ -2228,7 +2450,11 @@ class Manager(QObject):
         m.addAction(f"↶ Undo last    ({hk['undo']})", lambda: self.undo())
         m.addAction(f"↺ Reset this case…    ({hk['reset']})", lambda: self.reset_case())
         m.addSeparator()
-        m.addAction("📝 Edit checklist…", lambda: self.edit_checklist())
+        if self.sheet.is_google:
+            m.addAction("📝 Edit checklist in the Google Sheet…", lambda: self.open_tab("checklist"))
+            m.addAction("🔄 Sync checklist & operators now", lambda: self.sync_now())
+        else:
+            m.addAction("📝 Edit checklist…", lambda: self.edit_checklist())
         m.addAction("📊 Open results sheet", lambda: self.open_sheet())
         if self.sheet.is_google:
             m.addAction("☁ Google Sheet: connected ✓   (change…)", lambda: self.connect_google())
@@ -2299,7 +2525,7 @@ QFrame { background: transparent; border: none; }
 """
 
 MENU_STYLE = """
-QMenu { background: #2a2f38; color: #e8eaed; border: 1px solid #4a90d9; padding: 4px; }
+QMenu { background: #2a2f38; color: #e8eaed; border: 1px solid #4a90d9; padding: 4px; menu-scrollable: 1; }
 QMenu::item { padding: 5px 22px; }
 QMenu::item:selected { background: #2f4f7a; }
 QMenu::item:disabled { color: #6b7280; }
